@@ -182,15 +182,48 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ inputs.python-version }}
-          # Every run re-downloaded the full dependency set from PyPI. Caching
-          # the pip directory keyed on the dependency declaration cuts the
-          # install step to a restore on any run whose deps have not changed,
-          # which is nearly all of them. Costs nothing when it misses.
+          # CACHING IS OFF ON THE SELF-HOSTED RUNNERS, DELIBERATELY. It did not
+          # "cost nothing when it misses" — as written it was the single most
+          # expensive thing this workflow did. Measured on syntropical/governance
+          # run 49941613844, a GREEN run on main, 2026-12-17:
+          #
+          #     Install dependencies ......     39s
+          #     Run tests .................  17m 41s
+          #     Post Set up Python ........  32m 10s   <- saving this cache
+          #     job total .................  50m 54s
+          #
+          # 1.617 GB pushed at 0.8 MB/s, 63% of the job's wall clock, to make a
+          # 39-second step faster. Nothing failed, which is why it survived: the
+          # step is green and the cost is in the post-job cleanup where nobody
+          # looks.
+          #
+          # It cannot pay for itself here, because these runners ALREADY keep
+          # pip's cache on local disk between jobs — `pip cache dir` resolves to
+          # /home/github-runner/.home-N/.cache/pip, outside _work, and no job
+          # hook clears it. In that same run the Actions cache MISSED ("pip cache
+          # is not found", nothing restored) and pip still reported 163 "Using
+          # cached" against 8 "Downloading". The local directory is doing the
+          # work; the Actions round-trip only copies it over the wire.
+          #
+          # Worse, that directory is shared by every repo on the runner instance,
+          # so the blob is the whole fleet's wheels and not this repo's: ~1.5 GB
+          # per save against a 10 GB per-repo cache limit, so six saves evict one
+          # another. That is why the key missed every single time and re-uploaded
+          # every single time — a thrash loop that only ever spent.
+          #
+          # And the runners are the fleet's scarcest resource (five instances),
+          # so half an hour of post-job upload is half an hour a queued job waits.
+          #
+          # On GITHUB-HOSTED runners none of that holds: the VM is thrown away, so
+          # nothing persists locally, and the cache is this repo's deps alone.
+          # There the cache is worth having, hence a gate rather than deleting the
+          # input. A runner too old to report `runner.environment` yields '',
+          # which falls through to no cache — the safe direction.
           #
           # `cache: pip` needs a dependency file to hash or it errors, and repos
           # in this fleet declare deps in pyproject.toml rather than a
           # requirements.txt, so the path is named explicitly.
-          cache: ${{ inputs.installer == 'pip' && 'pip' || '' }}
+          cache: ${{ (runner.environment == 'github-hosted' && inputs.installer == 'pip') && 'pip' || '' }}
           cache-dependency-path: pyproject.toml
 
       - name: Install uv
