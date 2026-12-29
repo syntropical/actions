@@ -1,0 +1,53 @@
+name: Sync main to stage
+
+# Keeps `stage` containing `main`, so promotions stop reading BEHIND.
+#
+# Every promotion (stage -> main) and every hotfix-to-main leaves `main` holding commits
+# `stage` does not have. Where `main` requires a status check on a branch UP TO DATE with
+# its base -- `strict: true` in classic protection, `strict_required_status_checks_policy`
+# in a ruleset -- the NEXT promotion PR then reads BEHIND and cannot merge, however green
+# it is. Left alone the two branches drift until nobody can promote at all. `collaboration`
+# reached 62 commits one way and 7 the other with `main` not an ancestor of `stage`, and
+# shipped its last intranet release as a hand-made cherry-pick rather than a promotion.
+#
+# This moves no work forward: every commit it carries is already on `main`, already built,
+# signed and published. It only restores the ancestry the strict check reads.
+#
+# The rule itself lives in governance so it is not copied into every module -- the same
+# split automerge-run.yml uses. Read that file before changing behaviour here; in
+# particular it NEVER squashes (a squash would leave `main` still not an ancestor and this
+# would reopen the same PR forever), and it relies on automerge skipping head `main`.
+#
+# Turn it off for this repo by setting the `SYNC_MAIN_TO_STAGE` variable to `off`.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    # Backstop. A push event can be missed, a merge can fail transiently, and drift can
+    # arrive from somewhere this workflow never saw. Cheap: it exits in one API call when
+    # there is nothing to do, which is almost always.
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Report the drift, open and merge nothing"
+        type: boolean
+        default: true
+
+concurrency:
+  # Never cancel: a half-finished sync leaves an open PR nobody is driving.
+  group: sync-main-to-stage
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    uses: syntropical/governance/.github/workflows/sync-main-to-stage-run.yml@main
+    with:
+      app-id: ${{ vars.CANONICAL_REPO_APP_ID }}
+      dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+    secrets:
+      app-private-key: ${{ secrets.CANONICAL_REPO_APP_PRIVATE_KEY }}
