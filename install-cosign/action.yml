@@ -1,0 +1,12 @@
+name: install-cosign
+description: >-
+  Puts one pinned, checksum-verified cosign on PATH. A runner that keeps its tool
+  cache between jobs downloads it once; every job still verifies its own copy.
+# No inputs on purpose: the version and its checksums change together, in install.sh.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+      run: bash "$ACTION_DIR/install.sh"
