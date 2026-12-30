@@ -31,6 +31,8 @@ def run(tmp_path):
     assert swapped == 2, "expected one pinned checksum per architecture"
     script = tmp_path / "install.sh"
     script.write_text(text)
+    helper = ACTION / "cosign-retry"
+    (tmp_path / helper.name).write_text(helper.read_text())
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -137,6 +139,12 @@ def test_works_without_a_usable_cache(run, tmp_path, case):
     proc, binary = run(tool_cache=target)
     assert proc.returncode == 0, proc.stderr
     assert _output(binary) == "genuine"
+
+
+def test_the_retry_helper_is_put_beside_cosign(run):
+    _, binary = run()
+    helper = binary.parent / "cosign-retry"
+    assert os.access(helper, os.X_OK)
 
 
 def test_an_unpinned_architecture_is_refused(run):

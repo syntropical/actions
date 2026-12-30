@@ -2,6 +2,7 @@ name: install-cosign
 description: >-
   Puts one pinned, checksum-verified cosign on PATH. A runner that keeps its tool
   cache between jobs downloads it once; every job still verifies its own copy.
+  Also provides cosign-retry, which repeats a call only when the connection dropped.
 # No inputs on purpose: the version and its checksums change together, in install.sh.
 runs:
   using: composite
