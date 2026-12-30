@@ -1,9 +1,10 @@
-# The opening-and-merging half of a module's sync-main-to-stage.yml. A module keeps its own
-# triggers and calls this, so the rule lives in one place.
+# The opening-and-merging half of every module's sync-main-to-stage.yml. A module keeps its
+# own triggers and calls this, so the rule lives in one place -- the same split as
+# automerge-run.yml.
 #
-# WHAT IT IS FOR. Every promotion (stage -> main) and every hotfix straight to main leaves
-# `main` holding commits `stage` does not have. A `main` that requires a status check on a
-# branch UP TO DATE with its base -- `strict: true` in classic protection,
+# WHAT IT IS FOR. Every promotion (stage -> main) and every hotfix-to-main leaves `main`
+# holding commits `stage` does not have. A `main` that requires a status check on a branch
+# UP TO DATE with its base -- `strict: true` in classic protection,
 # `strict_required_status_checks_policy: true` in a ruleset -- then makes EVERY open
 # promotion PR read BEHIND and refuse to merge, however green it is. Left alone the two
 # branches drift until nobody can promote at all, and releases start going out as hand-made
@@ -19,23 +20,23 @@
 # read BEHIND, and this workflow would open the same pull request again on the next push,
 # forever. The ancestry is the entire point; the content is incidental.
 #
-# NO CONTENTION WITH automerge, BUT ONLY BECAUSE OF ONE LINE. A module's automerge merges
-# with `--squash`, which would defeat the paragraph above. What prevents it is automerge's
-# head-branch exclusion list, which skips head `main` and head `stage`. The PR opened here
-# has head `main`, so automerge skips it. DO NOT REMOVE `main` or `stage` from that list.
-# Note what such a list does NOT cover: a one-off convergence branch is fair game for
-# automerge, so give one the `hold` label and merge it by hand with `--merge`.
+# AUTOMERGE TREATS THIS PULL REQUEST DIFFERENTLY, BY ITS HEAD BRANCH. automerge-run.yml squashes
+# everything else, which would defeat the paragraph above; for head `main` it uses `--merge` and
+# never updates the branch, because that branch is main. Keep both. A one-off convergence branch
+# gets neither, so give one the `hold` label and merge it by hand with `--merge`.
 #
 # WHY A PULL REQUEST AND NOT A PUSH. Some modules protect `stage` so that nothing may push to
 # it -- not an admin, not the App. A PR is the only door there, and using one everywhere means
 # one shape to debug. It stays reviewable and revertible either way.
 #
-# IT SUITS BOTH PROTECTION MODELS, WHICH IS WHY IT USES --auto. Where `stage` requires checks
-# the merge waits for them; where `stage` requires none GitHub merges on the spot. If
-# auto-merge is refused at the repo level it falls back to polling in-job. When working out
-# which model a repository uses, CHECK BOTH `repos/<r>/rulesets` AND
-# `repos/<r>/branches/<b>/protection`: a repository can show only a deletion rule at the
-# rulesets endpoint and read as unprotected, while its real rules live at the other.
+# IT MERGES ONLY WHEN EVERY CHECK PASSED, AND NEVER WITH --auto. GitHub's auto-merge waits for
+# REQUIRED checks, and most stage branches require none, so `--auto` merged a sync the moment it
+# opened, over checks that then failed -- seen more than once in practice. "Already on main" does not make it
+# green: a sync can join two halves that never ran together. So this run reads
+# the checks itself, for at most eight minutes, because waiting longer would hold a runner the
+# checks need. After that automerge-run.yml merges it when the last check passes, and where a
+# module has no automerge, the next run of this workflow does. A failed check fails this run by
+# name and leaves the pull request open.
 name: Sync main to stage run
 
 on:
@@ -65,8 +66,7 @@ jobs:
     # still apply.
     if: github.repository_owner == 'syntropical' && vars.SYNC_MAIN_TO_STAGE != 'off'
     runs-on: ${{ vars.CI_RUNS_ON || 'syntropical-quick' }}
-    # Generous because the auto-merge fallback below waits in-job for stage's checks.
-    timeout-minutes: 15
+    timeout-minutes: 12
     steps:
       - name: Mint a token for this repository
         id: token
@@ -129,10 +129,9 @@ jobs:
           under a new SHA, `main` would still not be an ancestor of `stage`, and this pull request
           would be opened again on the next push.
 
-          Where `stage` requires checks this waits on GitHub's auto-merge rather than merging on the
-          spot. If it is still sitting here well after its checks finished, either a check failed
-          or it conflicts - see the workflow run and resolve it by hand. Until it
-          is resolved, promotions stay blocked.
+          It merges by itself once every check here has passed. If it is still open well after
+          they finished, a check failed or it conflicts: fix that by hand. Until then, promotions
+          may stay blocked.
           MD
             # `gh pr create` has NO --json flag. It prints the new PR's URL on stdout, and
             # reading the number back out of that URL is the only way to get it.
@@ -159,22 +158,21 @@ jobs:
             echo "reusing open sync #$n"
           fi
 
-          # A conflict needs a human and is reported loudly; nothing else here can fix it.
-          # GitHub computes mergeability asynchronously, so UNKNOWN just means "not yet".
-          for i in 1 2 3 4 5 6; do
-            info=$(gh pr view "$n" -R "$REPO" \
-              --json state,mergeable,mergeStateStatus \
-              --jq '[.state,.mergeable,.mergeStateStatus]|@tsv' || echo "")
-            state=$(cut -f1 <<<"$info"); mergeable=$(cut -f2 <<<"$info")
-            msstatus=$(cut -f3 <<<"$info")
-            echo "  attempt $i: $state $mergeable $msstatus"
+          # Look, wait, look again: at most eight minutes, then automerge or the hourly run finishes it.
+          # A green result counts only when seen twice in a row, because a workflow can list a check
+          # after quicker ones have already passed.
+          green=""
+          for i in $(seq 1 24); do
+            [ "$i" -gt 1 ] && sleep 20
+            pr=$(gh pr view "$n" -R "$REPO" \
+              --json state,mergeable,headRefOid,createdAt,labels || echo '{}')
+            state=$(jq -r '.state // ""' <<<"$pr"); mergeable=$(jq -r '.mergeable // "UNKNOWN"' <<<"$pr")
+            sha=$(jq -r '.headRefOid // ""' <<<"$pr")
             [ "$state" = MERGED ] && { echo "::notice::#$n already merged."; exit 0; }
-            [ "$mergeable" != UNKNOWN ] && break
-            sleep 10
-          done
 
-          if [ "$mergeable" = CONFLICTING ]; then
-            cat >> "$GITHUB_STEP_SUMMARY" <<MD
+            # A conflict needs a human and is reported loudly; nothing else here can fix it.
+            if [ "$mergeable" = CONFLICTING ]; then
+              cat >> "$GITHUB_STEP_SUMMARY" <<MD
           ### Sync main into stage conflicts
 
           Pull request #$n cannot merge cleanly. **Promotions are blocked until it is
@@ -182,42 +180,64 @@ jobs:
 
           Resolve it by hand, then this workflow goes quiet again.
           MD
-            echo "::error title=Sync main into stage conflicts::PR #$n needs a human. Promotions stay blocked until it merges."
-            exit 1
-          fi
-
-          # Hand the waiting to GitHub. --auto merges the moment stage's required checks
-          # pass, and merges straight away if they already have. --merge, never --squash.
-          if gh pr merge "$n" -R "$REPO" --merge --auto; then
-            final=$(gh pr view "$n" -R "$REPO" --json state --jq .state)
-            if [ "$final" = MERGED ]; then
-              echo "::notice::Merged sync #$n - stage now contains main."
-            else
-              echo "::notice::Auto-merge armed on sync #$n - it lands when stage's checks pass."
+              echo "::error title=Sync main into stage conflicts::PR #$n conflicts and needs a human. Promotions stay blocked until it merges."
+              exit 1
             fi
-            exit 0
-          fi
 
-          # Auto-merge refused (turned off at the repo level, or no longer permitted).
-          # Fall back to waiting it out in-job.
-          echo "::warning::Auto-merge refused on #$n - falling back to polling."
-          for i in $(seq 1 21); do
-            m=$(gh pr view "$n" -R "$REPO" --json state,mergeable --jq '.state+" "+.mergeable')
-            echo "  fallback attempt $i: $m"
-            case "$m" in
-              MERGED*) echo "::notice::#$n already merged."; exit 0;;
-              "OPEN MERGEABLE")
-                if gh pr merge "$n" -R "$REPO" --merge; then
-                  echo "::notice::Merged sync #$n - stage now contains main."
-                  exit 0
-                fi
-                echo "  merge refused (checks probably still running), retrying";;
-              "OPEN CONFLICTING")
-                echo "::error title=Sync main into stage conflicts::PR #$n needs a human. Promotions stay blocked until it merges."
-                exit 1;;
-            esac
-            sleep 20
+            if jq -e 'any(.labels[]?; .name=="hold")' <<<"$pr" >/dev/null; then
+              echo "::notice::#$n is labelled hold - leaving it."
+              exit 0
+            fi
+
+            # Only what the pull request itself started. Its branch is main, so the checks of every push
+            # to main sit on the same commit: publishing, the mirror, automerge, and this very run,
+            # which would wait for itself. If they cannot be read, nothing merges.
+            all=$(gh api graphql --paginate -F o="${REPO%/*}" -F r="${REPO#*/}" -F n="$n" -f query='
+              query($o:String!,$r:String!,$n:Int!,$endCursor:String){repository(owner:$o,name:$r){pullRequest(number:$n){
+                commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100,after:$endCursor){
+                  pageInfo{hasNextPage endCursor} nodes{__typename
+                    ... on CheckRun{name conclusion startedAt checkSuite{workflowRun{event workflow{name}}}}
+                    ... on StatusContext{context state}}}}}}}}}}' \
+              | jq -cs '[.[].data.repository.pullRequest.commits.nodes[].commit.statusCheckRollup.contexts.nodes[]?
+                | select(.__typename=="StatusContext" or ((.checkSuite.workflowRun.event // "") | startswith("pull_request")))
+                | {name: (.name // .context), workflowName: .checkSuite.workflowRun.workflow.name, conclusion, state, startedAt}]') || all=""
+            [ -n "$all" ] || { echo "  look $i: the checks could not be read"; green=""; total=0; pending="unknown"; continue; }
+            # Every check counts, required or not. The same rule as automerge-run.yml: a cancelled
+            # run is set aside only when the same check of the same workflow passed later.
+            checks=$(jq -c '. as $all | [$all[]
+              | . + {result: (if (.conclusion//"") != "" then .conclusion else (.state//"") end)}
+              | select(.result as $c | ["SUCCESS","SKIPPED","NEUTRAL"] | index($c) | not)
+              | select(. as $r | .result=="CANCELLED" and any($all[]; .conclusion=="SUCCESS"
+                  and .workflowName==$r.workflowName and .name==$r.name and .startedAt>$r.startedAt) | not)
+              | {name, pending: (.result | IN("","PENDING","EXPECTED"))}]
+              | {failed: [.[]|select(.pending|not)|.name]|unique, pending: [.[]|select(.pending)|.name]|unique}' <<<"$all")
+            total=$(jq length <<<"$all")
+            failed=$(jq -r '.failed|join(", ")' <<<"$checks"); pending=$(jq -r '.pending|join(", ")' <<<"$checks")
+            echo "  look $i: $state $mergeable, $total checks${failed:+, failed: $failed}${pending:+, running: $pending}"
+
+            if [ -n "$failed" ]; then
+              echo "- Sync #$n is not merged. These checks did not pass: $failed" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error title=Sync main into stage has failed checks::PR #$n stays open: $failed. Fix it or re-run them; promotions may stay blocked until it merges."
+              exit 1
+            fi
+            if [ "$total" -eq 0 ] || [ -n "$pending" ] || [ "$mergeable" != MERGEABLE ]; then green=""; continue; fi
+            if [ "$green" != "$sha" ]; then green=$sha; continue; fi
+
+            # --merge, never --squash, and only the commit whose checks were read.
+            if gh pr merge "$n" -R "$REPO" --merge --match-head-commit "$sha"; then
+              echo "::notice::Merged sync #$n - stage now contains main."
+              exit 0
+            fi
+            echo "  merge refused, looking again"; green=""
           done
 
-          echo "::error title=Sync main into stage did not merge::PR #$n is open but never became mergeable. Promotions stay blocked until it merges."
-          exit 1
+          # None listed on a pull request this old means none will come.
+          if [ "${total:-0}" -eq 0 ] && [ -z "$pending" ] && jq -e '(.createdAt // empty | fromdate) < now - 900' <<<"$pr" >/dev/null; then
+            echo "::error title=Sync main into stage has no checks::PR #$n: no checks ever ran on it, so nothing says it is safe to merge. It needs a human."
+            exit 1
+          fi
+          if [ "${total:-0}" -gt 0 ] && [ -z "$pending" ]; then
+            echo "::error title=Sync main into stage did not merge::GitHub would not merge PR #$n although its checks passed. Promotions may stay blocked until it merges."
+            exit 1
+          fi
+          echo "::notice::#$n: still running: ${pending:-checks not listed yet}. Automerge or the hourly run merges it once every check passes."
