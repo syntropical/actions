@@ -158,12 +158,11 @@ jobs:
             echo "reusing open sync #$n"
           fi
 
-          # Look, wait, look again: at most eight minutes, then automerge or the hourly run finishes it.
-          # A green result counts only when seen twice in a row, because a workflow can list a check
-          # after quicker ones have already passed.
-          green=""
-          for i in $(seq 1 24); do
-            [ "$i" -gt 1 ] && sleep 20
+          # One look at the sync pull request, named by $1 for the log. Sets `green` to the commit
+          # a green reading was seen at; exits the run on a merge, a conflict, a failed check or the
+          # `hold` label. It is a function because the loop below is not the only caller: see the
+          # confirming look after it.
+          look() {
             pr=$(gh pr view "$n" -R "$REPO" \
               --json state,mergeable,headRefOid,createdAt,labels || echo '{}')
             state=$(jq -r '.state // ""' <<<"$pr"); mergeable=$(jq -r '.mergeable // "UNKNOWN"' <<<"$pr")
@@ -201,7 +200,7 @@ jobs:
               | jq -cs '[.[].data.repository.pullRequest.commits.nodes[].commit.statusCheckRollup.contexts.nodes[]?
                 | select(.__typename=="StatusContext" or ((.checkSuite.workflowRun.event // "") | startswith("pull_request")))
                 | {name: (.name // .context), workflowName: .checkSuite.workflowRun.workflow.name, conclusion, state, startedAt}]') || all=""
-            [ -n "$all" ] || { echo "  look $i: the checks could not be read"; green=""; total=0; pending="unknown"; continue; }
+            [ -n "$all" ] || { echo "  $1: the checks could not be read"; green=""; total=0; pending="unknown"; return 0; }
             # Every check counts, required or not. The same rule as automerge-run.yml: a cancelled
             # run is set aside only when the same check of the same workflow passed later.
             checks=$(jq -c '. as $all | [$all[]
@@ -213,15 +212,15 @@ jobs:
               | {failed: [.[]|select(.pending|not)|.name]|unique, pending: [.[]|select(.pending)|.name]|unique}' <<<"$all")
             total=$(jq length <<<"$all")
             failed=$(jq -r '.failed|join(", ")' <<<"$checks"); pending=$(jq -r '.pending|join(", ")' <<<"$checks")
-            echo "  look $i: $state $mergeable, $total checks${failed:+, failed: $failed}${pending:+, running: $pending}"
+            echo "  $1: $state $mergeable, $total checks${failed:+, failed: $failed}${pending:+, running: $pending}"
 
             if [ -n "$failed" ]; then
               echo "- Sync #$n is not merged. These checks did not pass: $failed" >> "$GITHUB_STEP_SUMMARY"
               echo "::error title=Sync main into stage has failed checks::PR #$n stays open: $failed. Fix it or re-run them; promotions may stay blocked until it merges."
               exit 1
             fi
-            if [ "$total" -eq 0 ] || [ -n "$pending" ] || [ "$mergeable" != MERGEABLE ]; then green=""; continue; fi
-            if [ "$green" != "$sha" ]; then green=$sha; continue; fi
+            if [ "$total" -eq 0 ] || [ -n "$pending" ] || [ "$mergeable" != MERGEABLE ]; then green=""; return 0; fi
+            if [ "$green" != "$sha" ]; then green=$sha; return 0; fi
 
             # --merge, never --squash, and only the commit whose checks were read.
             if gh pr merge "$n" -R "$REPO" --merge --match-head-commit "$sha"; then
@@ -229,7 +228,27 @@ jobs:
               exit 0
             fi
             echo "  merge refused, looking again"; green=""
+          }
+
+          # Look, wait, look again: at most eight minutes, then automerge or the hourly run finishes it.
+          # A green result counts only when seen twice in a row, because a workflow can list a check
+          # after quicker ones have already passed.
+          green=""
+          for i in $(seq 1 24); do
+            [ "$i" -gt 1 ] && sleep 20
+            look "look $i"
           done
+
+          # The loop can run out on the very look that FIRST turns green, and then merging -- which
+          # needs two green looks in a row -- never happens, however green the pull request is. That
+          # is not GitHub refusing: `gh pr merge` was never called. Reporting it as a refusal sent a
+          # reader to branch protection and `--match-head-commit` for a bug that was neither
+          # (`calendar` run 52696838462: look 23 pending, look 24 green, failed on the spot). So take
+          # the confirming look here, and let the error below mean only what it says.
+          if [ -n "$green" ]; then
+            sleep 20
+            look "confirming look"
+          fi
 
           # None listed on a pull request this old means none will come.
           if [ "${total:-0}" -eq 0 ] && [ -z "$pending" ] && jq -e '(.createdAt // empty | fromdate) < now - 900' <<<"$pr" >/dev/null; then

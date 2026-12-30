@@ -44,7 +44,7 @@ elif a[0] == "api":
 elif a[:2] == ["pr", "list"]: print(7 if s["open"] else "")
 elif a[:2] == ["pr", "create"]: print("https://github.com/o/r/pull/7")
 elif a[:2] == ["pr", "view"]: print(json.dumps(s["pr"]))
-elif a[:2] == ["pr", "merge"]: open(d + "/merged", "a").write(" ".join(a[2:]) + "\\n")
+elif a[:2] == ["pr", "merge"]: sys.exit(1) if s["refuse"] else open(d + "/merged", "a").write(" ".join(a[2:]) + "\\n")
 else: sys.exit(9)
 """
 
@@ -74,9 +74,9 @@ def sync(tmp_path):
         tool.chmod(0o755)
 
     def run(checks=(), then=(), opened=True, status="ahead", mergeable="MERGEABLE", labels=(), dry=False, unreadable=False,
-            created="2026-01-01T10:00:00Z"):
+            created="2026-01-01T10:00:00Z", refuse=False):
         (fake / "state.json").write_text(json.dumps({
-            "open": opened, "unreadable": unreadable, "looks": [graphql(c) for c in (checks, *then)], "compare": {"s": status, "a": 2, "b": 0},
+            "open": opened, "unreadable": unreadable, "refuse": refuse, "looks": [graphql(c) for c in (checks, *then)], "compare": {"s": status, "a": 2, "b": 0},
             "pr": {"state": "OPEN", "mergeable": mergeable, "headRefOid": SHA, "createdAt": created,
                    "labels": [{"name": n} for n in labels]}}))
         env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "FAKE": str(fake), "REPO": "o/r", "GH_TOKEN": "x",
@@ -113,6 +113,25 @@ def test_a_check_still_running_leaves_it_to_automerge(sync, bad):
 def test_it_merges_within_the_run_when_the_checks_finish_soon(sync):
     code, merged, log, _ = sync([], then=[[check("")], [check()]], opened=False, created="2999-01-01T00:00:00Z")
     assert code == 0 and "--merge" in merged, log
+
+
+def test_a_sync_that_turns_green_on_the_last_look_still_merges(sync):
+    """Merging needs two green looks in a row, and the loop's budget is 24 of them.
+
+    So a sync whose checks finish on the 24th look used to be abandoned one look short -- and
+    reported as `GitHub would not merge`, having never called `gh pr merge` at all. That message
+    sent a reader to branch protection and --match-head-commit for a bug that was neither.
+    Seen in syntropical/calendar run 52696838462: look 23 pending, look 24 green, failed there.
+    """
+    code, merged, log, _ = sync([check("")], then=[[check("")]] * 22 + [[check()]])
+    assert code == 0 and "--merge" in merged, log
+    assert "would not merge" not in log
+
+
+def test_a_merge_github_really_refuses_is_still_reported(sync):
+    """The error above has to keep meaning what it says: asked, and refused."""
+    code, merged, log, _ = sync([check()], refuse=True)
+    assert merged == "" and code == 1 and "would not merge" in log, log
 
 
 def test_a_check_listed_late_is_not_missed(sync):
