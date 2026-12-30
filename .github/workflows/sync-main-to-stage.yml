@@ -13,10 +13,11 @@ name: Sync main to stage
 # This moves no work forward: every commit it carries is already on `main`, already built,
 # signed and published. It only restores the ancestry the strict check reads.
 #
-# The rule itself lives in governance so it is not copied into every module -- the same
-# split automerge-run.yml uses. Read that file before changing behaviour here; in
-# particular it NEVER squashes (a squash would leave `main` still not an ancestor and this
-# would reopen the same PR forever), and it relies on automerge skipping head `main`.
+# The rule itself lives in sync-main-to-stage-run.yml in this repo, so it is not copied into
+# every module -- the same split automerge-run.yml uses. Read that file before changing
+# behaviour here; in particular it NEVER squashes (a squash would leave `main` still not an
+# ancestor and this would reopen the same PR forever), and it relies on automerge skipping
+# head `main`. Its behaviour is asserted in scripts/sdlc/tests/test_sync_main_to_stage.py.
 #
 # Turn it off for this repo by setting the `SYNC_MAIN_TO_STAGE` variable to `off`.
 
