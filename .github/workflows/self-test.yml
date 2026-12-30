@@ -22,6 +22,20 @@ jobs:
       - run: python -m pip install --quiet pytest==8.3.5 pyyaml==6.0.2
       - run: python -m pytest scripts/sdlc/tests -q
 
+  # The real binary, twice: the second install must come from the tool cache.
+  install-cosign:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./install-cosign
+      - run: test -f "$RUNNER_TOOL_CACHE"/cosign/v2.5.2/cosign-linux-amd64
+      - uses: ./install-cosign
+      - run: |
+          cosign version
+          case "$(command -v cosign)" in "$RUNNER_TEMP"/*) ;; *) exit 1 ;; esac
+
   # Dogfood: run this PR's own secure-sdlc.yml, with the gate script from this
   # PR's commit, against this repo.
   secure-sdlc:
