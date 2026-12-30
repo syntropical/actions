@@ -45,7 +45,7 @@ permissions:
 
 jobs:
   sync:
-    uses: syntropical/governance/.github/workflows/sync-main-to-stage-run.yml@main
+    uses: syntropical/actions/.github/workflows/sync-main-to-stage-run.yml@main
     with:
       app-id: ${{ vars.CANONICAL_REPO_APP_ID }}
       dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
