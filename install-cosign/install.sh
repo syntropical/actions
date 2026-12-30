@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Put a pinned cosign on PATH, reusing the runner's tool cache when it has one.
+# Put a pinned cosign (and cosign-retry) on PATH, reusing the runner's tool cache when it has one.
 #
 # Every job on a persistent runner can write to the tool cache, so what is in it is
 # untrusted. The job takes its own copy and checksums THAT, on every run; only a copy
@@ -62,5 +62,6 @@ if [ "$source" = download ]; then
 fi
 
 chmod 0755 "$bin"
+install -m 0755 "$(dirname "${BASH_SOURCE[0]}")/cosign-retry" "${dir}/cosign-retry"
 echo "$dir" >> "$GITHUB_PATH"
 echo "cosign ${VERSION} from ${source}, checksum verified"

@@ -34,6 +34,7 @@ jobs:
       - uses: ./install-cosign
       - run: |
           cosign version
+          cosign-retry version
           case "$(command -v cosign)" in "$RUNNER_TEMP"/*) ;; *) exit 1 ;; esac
 
   # Dogfood: run this PR's own secure-sdlc.yml, with the gate script from this
