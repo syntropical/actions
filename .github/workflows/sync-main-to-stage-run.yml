@@ -1,0 +1,223 @@
+# The opening-and-merging half of a module's sync-main-to-stage.yml. A module keeps its own
+# triggers and calls this, so the rule lives in one place.
+#
+# WHAT IT IS FOR. Every promotion (stage -> main) and every hotfix straight to main leaves
+# `main` holding commits `stage` does not have. A `main` that requires a status check on a
+# branch UP TO DATE with its base -- `strict: true` in classic protection,
+# `strict_required_status_checks_policy: true` in a ruleset -- then makes EVERY open
+# promotion PR read BEHIND and refuse to merge, however green it is. Left alone the two
+# branches drift until nobody can promote at all, and releases start going out as hand-made
+# cherry-picks instead of promotions.
+#
+# This keeps `stage` containing `main`, so that never happens. It moves no work forward:
+# every commit it carries is already on `main`, already built, signed and published.
+#
+# --- Four things to know before changing this ---
+#
+# WHY A MERGE COMMIT AND NEVER A SQUASH. A squash would give `stage` main's content under a
+# fresh SHA. `main` would still not be an ancestor of `stage`, the strict check would still
+# read BEHIND, and this workflow would open the same pull request again on the next push,
+# forever. The ancestry is the entire point; the content is incidental.
+#
+# NO CONTENTION WITH automerge, BUT ONLY BECAUSE OF ONE LINE. A module's automerge merges
+# with `--squash`, which would defeat the paragraph above. What prevents it is automerge's
+# head-branch exclusion list, which skips head `main` and head `stage`. The PR opened here
+# has head `main`, so automerge skips it. DO NOT REMOVE `main` or `stage` from that list.
+# Note what such a list does NOT cover: a one-off convergence branch is fair game for
+# automerge, so give one the `hold` label and merge it by hand with `--merge`.
+#
+# WHY A PULL REQUEST AND NOT A PUSH. Some modules protect `stage` so that nothing may push to
+# it -- not an admin, not the App. A PR is the only door there, and using one everywhere means
+# one shape to debug. It stays reviewable and revertible either way.
+#
+# IT SUITS BOTH PROTECTION MODELS, WHICH IS WHY IT USES --auto. Where `stage` requires checks
+# the merge waits for them; where `stage` requires none GitHub merges on the spot. If
+# auto-merge is refused at the repo level it falls back to polling in-job. When working out
+# which model a repository uses, CHECK BOTH `repos/<r>/rulesets` AND
+# `repos/<r>/branches/<b>/protection`: a repository can show only a deletion rule at the
+# rulesets endpoint and read as unprotected, while its real rules live at the other.
+name: Sync main to stage run
+
+on:
+  workflow_call:
+    inputs:
+      app-id:
+        description: The App that opens and merges the sync pull request.
+        type: string
+        required: true
+      dry-run:
+        description: Report the drift, open and merge nothing.
+        type: boolean
+        default: false
+    secrets:
+      app-private-key:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: Sync main to stage
+    # The mirror fans a module's caller out to partner mains. The owner gate keeps it from
+    # ever running there, exactly as publish-base.yml does. `vars` and `github.repository`
+    # resolve in the CALLING repository, so each module's own CI_RUNS_ON and the off switch
+    # still apply.
+    if: github.repository_owner == 'syntropical' && vars.SYNC_MAIN_TO_STAGE != 'off'
+    runs-on: ${{ vars.CI_RUNS_ON || 'syntropical-quick' }}
+    # Generous because the auto-merge fallback below waits in-job for stage's checks.
+    timeout-minutes: 15
+    steps:
+      - name: Mint a token for this repository
+        id: token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ inputs.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      - name: Open the sync pull request and merge it
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPO: ${{ github.repository }}
+          DRY: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+
+          if ! gh api "repos/$REPO/branches/stage" >/dev/null 2>&1; then
+            echo "::notice::No stage branch in $REPO - nothing to sync."
+            exit 0
+          fi
+
+          # compare/stage...main describes main RELATIVE TO stage:
+          #   identical / behind -> stage already contains main, nothing to do
+          #   ahead / diverged   -> main has commits stage lacks, so sync
+          cmp=$(gh api "repos/$REPO/compare/stage...main" --jq '{s:.status,a:.ahead_by,b:.behind_by}')
+          status=$(jq -r .s <<<"$cmp"); ahead=$(jq -r .a <<<"$cmp")
+          echo "main vs stage: $cmp"
+
+          if [ "$status" = identical ] || [ "$status" = behind ]; then
+            echo "::notice::stage already contains main ($status) - nothing to sync."
+            exit 0
+          fi
+
+          echo "::notice::main is $ahead commit(s) ahead of stage ($status)."
+
+          # Reuse an open sync PR rather than stacking a second one.
+          n=$(gh pr list -R "$REPO" --state open --base stage --head main \
+                --limit 1 --json number --jq '.[0].number // empty')
+
+          if [ "$DRY" = true ]; then
+            echo "::notice::DRY RUN - would sync ${n:+(reusing #$n)}${n:-(new PR)}."
+            exit 0
+          fi
+
+          if [ -z "$n" ]; then
+            cat > "$RUNNER_TEMP/sync-body.md" <<'MD'
+          `main` holds commits `stage` does not. While that is true, every open promotion PR
+          (`stage` -> `main`) reads `BEHIND` under main's `strict_required_status_checks_policy`
+          and cannot merge, however green it is.
+
+          Opened automatically by `.github/workflows/sync-main-to-stage.yml`.
+
+          **This moves no work forward.** Every commit here is already on `main` - already built,
+          signed and published. It only restores the ancestry the strict check reads,
+          so the next promotion is not blocked on paperwork.
+
+          It merges with a **merge commit, never a squash**: a squash would carry main's content
+          under a new SHA, `main` would still not be an ancestor of `stage`, and this pull request
+          would be opened again on the next push.
+
+          Where `stage` requires checks this waits on GitHub's auto-merge rather than merging on the
+          spot. If it is still sitting here well after its checks finished, either a check failed
+          or it conflicts - see the workflow run and resolve it by hand. Until it
+          is resolved, promotions stay blocked.
+          MD
+            # `gh pr create` has NO --json flag. It prints the new PR's URL on stdout, and
+            # reading the number back out of that URL is the only way to get it.
+            if url=$(gh pr create -R "$REPO" --base stage --head main \
+                       --title "Sync main into stage (automated)" \
+                       --body-file "$RUNNER_TEMP/sync-body.md" 2>&1); then
+              n=$(printf '%s\n' "$url" | grep -oE 'pull/[0-9]+' | head -1 | cut -d/ -f2 || true)
+            else
+              # Losing a race with another run of this workflow is fine: reuse its PR. Any
+              # other failure is reported with what gh actually said, not a bare exit code.
+              echo "gh pr create said: $url"
+              n=""
+            fi
+            [ -z "$n" ] && n=$(gh pr list -R "$REPO" --state open --base stage --head main \
+                                 --limit 1 --json number --jq '.[0].number // empty' || true)
+            if [ -z "$n" ]; then
+              echo "::error title=Sync main into stage could not open a PR::No PR number came \
+            back from gh pr create and none is open to reuse. stage stays behind main, so \
+            promotions stay blocked."
+              exit 1
+            fi
+            echo "opened #$n"
+          else
+            echo "reusing open sync #$n"
+          fi
+
+          # A conflict needs a human and is reported loudly; nothing else here can fix it.
+          # GitHub computes mergeability asynchronously, so UNKNOWN just means "not yet".
+          for i in 1 2 3 4 5 6; do
+            info=$(gh pr view "$n" -R "$REPO" \
+              --json state,mergeable,mergeStateStatus \
+              --jq '[.state,.mergeable,.mergeStateStatus]|@tsv' || echo "")
+            state=$(cut -f1 <<<"$info"); mergeable=$(cut -f2 <<<"$info")
+            msstatus=$(cut -f3 <<<"$info")
+            echo "  attempt $i: $state $mergeable $msstatus"
+            [ "$state" = MERGED ] && { echo "::notice::#$n already merged."; exit 0; }
+            [ "$mergeable" != UNKNOWN ] && break
+            sleep 10
+          done
+
+          if [ "$mergeable" = CONFLICTING ]; then
+            cat >> "$GITHUB_STEP_SUMMARY" <<MD
+          ### Sync main into stage conflicts
+
+          Pull request #$n cannot merge cleanly. **Promotions are blocked until it is
+          resolved** — every \`stage\` -> \`main\` PR will read \`BEHIND\`.
+
+          Resolve it by hand, then this workflow goes quiet again.
+          MD
+            echo "::error title=Sync main into stage conflicts::PR #$n needs a human. Promotions stay blocked until it merges."
+            exit 1
+          fi
+
+          # Hand the waiting to GitHub. --auto merges the moment stage's required checks
+          # pass, and merges straight away if they already have. --merge, never --squash.
+          if gh pr merge "$n" -R "$REPO" --merge --auto; then
+            final=$(gh pr view "$n" -R "$REPO" --json state --jq .state)
+            if [ "$final" = MERGED ]; then
+              echo "::notice::Merged sync #$n - stage now contains main."
+            else
+              echo "::notice::Auto-merge armed on sync #$n - it lands when stage's checks pass."
+            fi
+            exit 0
+          fi
+
+          # Auto-merge refused (turned off at the repo level, or no longer permitted).
+          # Fall back to waiting it out in-job.
+          echo "::warning::Auto-merge refused on #$n - falling back to polling."
+          for i in $(seq 1 21); do
+            m=$(gh pr view "$n" -R "$REPO" --json state,mergeable --jq '.state+" "+.mergeable')
+            echo "  fallback attempt $i: $m"
+            case "$m" in
+              MERGED*) echo "::notice::#$n already merged."; exit 0;;
+              "OPEN MERGEABLE")
+                if gh pr merge "$n" -R "$REPO" --merge; then
+                  echo "::notice::Merged sync #$n - stage now contains main."
+                  exit 0
+                fi
+                echo "  merge refused (checks probably still running), retrying";;
+              "OPEN CONFLICTING")
+                echo "::error title=Sync main into stage conflicts::PR #$n needs a human. Promotions stay blocked until it merges."
+                exit 1;;
+            esac
+            sleep 20
+          done
+
+          echo "::error title=Sync main into stage did not merge::PR #$n is open but never became mergeable. Promotions stay blocked until it merges."
+          exit 1
