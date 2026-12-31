@@ -7,15 +7,27 @@
 #
 # Repeating `sign` or `attest` is safe: if the first try did get through, the image
 # carries a second valid signature for the same digest.
+#
+# When the request for the job's identity token drops, cosign asks a person to sign in
+# and waits ten minutes. Nobody can on a runner, so it is stopped there.
 set -uo pipefail
 
 dropped='unexpected EOF|connection (reset|refused)|broken pipe|TLS handshake timeout|i/o timeout|context deadline exceeded|temporary failure in name resolution|status(:| code:?)? ?50[234]|50[234] (Bad Gateway|Service Unavailable|Gateway Timeout)'
+prompt='Non-interactive mode detected, using device flow'
 errors=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/cosign-retry.XXXXXX")
 trap 'rm -f "$errors"' EXIT
 
 for try in 1 2 3; do
-  cosign "$@" 2> "$errors"
+  cosign "$@" 2> "$errors" <&0 &
+  pid=$!
+  prompted=
+  while kill -0 "$pid" 2>/dev/null; do
+    if grep -q "$prompt" "$errors"; then prompted=1; kill "$pid" 2>/dev/null; break; fi
+    sleep 0.5
+  done
+  wait "$pid" 2>/dev/null
   code=$?
+  [ -n "$prompted" ] && [ "$code" -ne 0 ] && code=1
   cat "$errors" >&2
   [ "$code" -eq 0 ] && exit 0
   [ "$try" -lt 3 ] && grep -qiE "$dropped" "$errors" || exit "$code"
